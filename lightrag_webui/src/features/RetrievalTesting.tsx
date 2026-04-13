@@ -3,17 +3,18 @@ import Input from '@/components/ui/Input'
 import Button from '@/components/ui/Button'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { throttle } from '@/lib/utils'
-import { queryText, queryTextStream } from '@/api/lightrag'
+import { queryText, queryTextStream, getDocumentFolders, FolderInfo } from '@/api/lightrag'
 import { errorMessage } from '@/lib/utils'
 import { useSettingsStore } from '@/stores/settings'
 import { useDebounce } from '@/hooks/useDebounce'
 import QuerySettings from '@/components/retrieval/QuerySettings'
 import { ChatMessage, MessageWithError } from '@/components/retrieval/ChatMessage'
-import { EraserIcon, SendIcon, CopyIcon } from 'lucide-react'
+import { EraserIcon, SendIcon, CopyIcon, FolderIcon, XIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { copyToClipboard } from '@/utils/clipboard'
 import type { QueryMode } from '@/api/lightrag'
+import { cn } from '@/lib/utils'
 
 // Helper function to generate unique IDs with browser compatibility
 const generateUniqueId = () => {
@@ -106,6 +107,17 @@ export default function RetrievalTesting() {
   // Get current tab to determine if this tab is active (for performance optimization)
   const currentTab = useSettingsStore.use.currentTab()
   const isRetrievalTabActive = currentTab === 'retrieval'
+
+  // Folder scope state
+  const [folders, setFolders] = useState<FolderInfo[]>([])
+  const [selectedFolder, setSelectedFolder] = useState<string | null>(null)
+  const [showFolderPicker, setShowFolderPicker] = useState(false)
+
+  useEffect(() => {
+    getDocumentFolders()
+      .then((data) => setFolders(data.folders))
+      .catch(() => {/* non-critical */})
+  }, [])
 
   const [messages, setMessages] = useState<MessageWithError[]>(() => {
     try {
@@ -354,10 +366,20 @@ export default function RetrievalTesting() {
         ? 3
         : configuredHistoryTurns
 
+      // Build folder-scope user_prompt prefix (injected before any user-set prompt)
+      const folderPromptPrefix = selectedFolder
+        ? `[Scope: Focus only on information from the "${selectedFolder}" folder/agency. If the question cannot be answered from those documents, say so.]\n\n`
+        : ''
+      const baseUserPrompt = state.querySettings.user_prompt || ''
+      const effectiveUserPrompt = folderPromptPrefix
+        ? folderPromptPrefix + baseUserPrompt
+        : baseUserPrompt || undefined
+
       const queryParams = {
         ...state.querySettings,
         query: actualQuery,
         response_type: 'Multiple Paragraphs',
+        ...(effectiveUserPrompt !== undefined ? { user_prompt: effectiveUserPrompt } : {}),
         conversation_history: effectiveHistoryTurns > 0
           ? prevMessages
             .filter((m) => m.isError !== true)
@@ -735,12 +757,75 @@ export default function RetrievalTesting() {
 
         <form
           onSubmit={handleSubmit}
-          className="flex shrink-0 items-center gap-2"
+          className="flex shrink-0 flex-col gap-2"
           autoComplete="on"
           method="post"
           action="#"
           role="search"
         >
+          {/* Folder scope row */}
+          {folders.length > 0 && (
+            <div className="relative flex items-center gap-2">
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowFolderPicker((v) => !v)}
+                  className={cn(
+                    'flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition-colors hover:bg-accent',
+                    selectedFolder ? 'border-primary text-primary bg-primary/5' : 'text-muted-foreground',
+                  )}
+                >
+                  <FolderIcon className="h-3.5 w-3.5" />
+                  <span>{selectedFolder ?? 'All folders'}</span>
+                  {selectedFolder && (
+                    <XIcon
+                      className="h-3 w-3 ml-0.5 hover:text-destructive"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setSelectedFolder(null)
+                        setShowFolderPicker(false)
+                      }}
+                    />
+                  )}
+                </button>
+                {showFolderPicker && (
+                  <div className="absolute bottom-full mb-1 left-0 z-50 rounded-md border bg-background shadow-md min-w-[160px] max-h-48 overflow-y-auto">
+                    <button
+                      type="button"
+                      onClick={() => { setSelectedFolder(null); setShowFolderPicker(false) }}
+                      className={cn(
+                        'flex w-full px-3 py-1.5 text-xs hover:bg-accent text-left',
+                        !selectedFolder && 'font-medium',
+                      )}
+                    >
+                      All folders
+                    </button>
+                    {folders.map((f) => (
+                      <button
+                        type="button"
+                        key={f.name}
+                        onClick={() => { setSelectedFolder(f.name); setShowFolderPicker(false) }}
+                        className={cn(
+                          'flex items-center justify-between w-full px-3 py-1.5 text-xs hover:bg-accent text-left',
+                          selectedFolder === f.name && 'font-medium bg-accent',
+                        )}
+                      >
+                        <span className="truncate">{f.name}</span>
+                        <span className="text-muted-foreground ml-2">{f.count}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {selectedFolder && (
+                <p className="text-xs text-muted-foreground">
+                  Scoping query to <span className="font-medium">{selectedFolder}</span>
+                </p>
+              )}
+            </div>
+          )}
+
+          <div className="flex items-center gap-2">
           {/* Hidden submit button to ensure form meets HTML standards */}
           <input type="submit" style={{ display: 'none' }} tabIndex={-1} />
           <Button
@@ -807,6 +892,7 @@ export default function RetrievalTesting() {
             <SendIcon />
             {t('retrievePanel.retrieval.send')}
           </Button>
+          </div>{/* end flex items-center gap-2 row */}
         </form>
       </div>
       <QuerySettings />

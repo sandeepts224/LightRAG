@@ -18,6 +18,7 @@ from fastapi import (
     BackgroundTasks,
     Depends,
     File,
+    Form,
     HTTPException,
     UploadFile,
 )
@@ -621,6 +622,9 @@ class DocumentsRequest(BaseModel):
 
     status_filter: Optional[DocStatus] = Field(
         default=None, description="Filter by document status, None for all statuses"
+    )
+    folder_filter: Optional[str] = Field(
+        default=None, description="Filter by folder name stored in document metadata"
     )
     page: int = Field(default=1, ge=1, description="Page number (1-based)")
     page_size: int = Field(
@@ -1229,7 +1233,7 @@ def _extract_xlsx(file_bytes: bytes) -> str:
 
 
 async def pipeline_enqueue_file(
-    rag: LightRAG, file_path: Path, track_id: str = None
+    rag: LightRAG, file_path: Path, track_id: str = None, folder: str = None
 ) -> tuple[bool, str]:
     """Add a file to the queue for processing
 
@@ -1237,6 +1241,7 @@ async def pipeline_enqueue_file(
         rag: LightRAG instance
         file_path: Path to the saved file
         track_id: Optional tracking ID, if not provided will be generated
+        folder: Optional folder name to store in document metadata
     Returns:
         tuple: (success: bool, track_id: str)
     """
@@ -1609,6 +1614,38 @@ async def pipeline_enqueue_file(
                     f"Successfully extracted and enqueued file: {file_path.name}"
                 )
 
+                # Update folder metadata if a folder was specified
+                if folder:
+                    try:
+                        docs_by_track = await rag.doc_status.get_docs_by_track_id(
+                            track_id
+                        )
+                        if docs_by_track:
+                            update_data = {}
+                            for doc_id, doc_status in docs_by_track.items():
+                                meta = dict(
+                                    getattr(doc_status, "metadata", None) or {}
+                                )
+                                meta["folder"] = folder
+                                update_data[doc_id] = {
+                                    "status": doc_status.status,
+                                    "content_summary": doc_status.content_summary,
+                                    "content_length": doc_status.content_length,
+                                    "file_path": doc_status.file_path,
+                                    "created_at": doc_status.created_at,
+                                    "updated_at": doc_status.updated_at,
+                                    "track_id": doc_status.track_id,
+                                    "chunks_count": doc_status.chunks_count,
+                                    "chunks_list": doc_status.chunks_list or [],
+                                    "error_msg": doc_status.error_msg,
+                                    "metadata": meta,
+                                }
+                            await rag.doc_status.upsert(update_data)
+                    except Exception as meta_err:
+                        logger.error(
+                            f"Error updating folder metadata for {file_path.name}: {meta_err}"
+                        )
+
                 # Move file to __enqueued__ directory after enqueuing
                 try:
                     enqueued_dir = file_path.parent / "__enqueued__"
@@ -1686,17 +1723,20 @@ async def pipeline_enqueue_file(
                 logger.error(f"Error deleting file {file_path}: {str(e)}")
 
 
-async def pipeline_index_file(rag: LightRAG, file_path: Path, track_id: str = None):
+async def pipeline_index_file(
+    rag: LightRAG, file_path: Path, track_id: str = None, folder: str = None
+):
     """Index a file with track_id
 
     Args:
         rag: LightRAG instance
         file_path: Path to the saved file
         track_id: Optional tracking ID
+        folder: Optional folder name to store in document metadata
     """
     try:
         success, returned_track_id = await pipeline_enqueue_file(
-            rag, file_path, track_id
+            rag, file_path, track_id, folder=folder
         )
         if success:
             await rag.apipeline_process_enqueue_documents()
@@ -2119,7 +2159,9 @@ def create_document_routes(
         "/upload", response_model=InsertResponse, dependencies=[Depends(combined_auth)]
     )
     async def upload_to_input_dir(
-        background_tasks: BackgroundTasks, file: UploadFile = File(...)
+        background_tasks: BackgroundTasks,
+        file: UploadFile = File(...),
+        folder: Optional[str] = Form(None),
     ):
         """
         Upload a file to the input directory and index it.
@@ -2266,8 +2308,13 @@ def create_document_routes(
 
             track_id = generate_track_id("upload")
 
+            # Normalize folder: strip whitespace and treat empty string as None
+            normalized_folder = folder.strip() if folder and folder.strip() else None
+
             # Add to background tasks and get track_id
-            background_tasks.add_task(pipeline_index_file, rag, file_path, track_id)
+            background_tasks.add_task(
+                pipeline_index_file, rag, file_path, track_id, normalized_folder
+            )
 
             return InsertResponse(
                 status="success",
@@ -3109,6 +3156,42 @@ def create_document_routes(
             logger.error(traceback.format_exc())
             raise HTTPException(status_code=500, detail=str(e))
 
+    @router.get(
+        "/folders",
+        dependencies=[Depends(combined_auth)],
+    )
+    async def get_document_folders() -> Dict[str, Any]:
+        """
+        Get all unique folder names from document metadata.
+
+        Returns:
+            Dict containing a list of folder names with document counts.
+        """
+        try:
+            # Fetch all documents and collect unique folder values
+            all_docs, _ = await rag.doc_status.get_docs_paginated(
+                status_filter=None,
+                page=1,
+                page_size=10000,
+                sort_field="updated_at",
+                sort_direction="desc",
+            )
+            folder_counts: Dict[str, int] = {}
+            for _doc_id, doc in all_docs:
+                folder = (doc.metadata or {}).get("folder")
+                if folder:
+                    folder_counts[folder] = folder_counts.get(folder, 0) + 1
+
+            folders = [
+                {"name": name, "count": count}
+                for name, count in sorted(folder_counts.items())
+            ]
+            return {"folders": folders, "total": len(folders)}
+        except Exception as e:
+            logger.error(f"Error getting document folders: {str(e)}")
+            logger.error(traceback.format_exc())
+            raise HTTPException(status_code=500, detail=str(e))
+
     @router.post(
         "/paginated",
         response_model=PaginatedDocsResponse,
@@ -3184,18 +3267,44 @@ def create_document_routes(
                 return result
 
             query_task_create_start = time.perf_counter()
-            docs_task = asyncio.create_task(
-                _timed_call(
-                    "get_docs_paginated",
-                    rag.doc_status.get_docs_paginated(
-                        status_filter=request.status_filter,
-                        page=request.page,
-                        page_size=request.page_size,
-                        sort_field=request.sort_field,
-                        sort_direction=request.sort_direction,
-                    ),
-                )
+
+            # When folder_filter is active we must fetch all matching docs and
+            # paginate in Python, because the storage layer does not support
+            # metadata-based filtering.
+            folder_filter = (
+                request.folder_filter.strip()
+                if request.folder_filter and request.folder_filter.strip()
+                else None
             )
+            if folder_filter:
+                # Fetch a large batch to cover all docs; real-world corpora are
+                # bounded by the number of ingested documents.
+                fetch_page_size = 10000
+                docs_task = asyncio.create_task(
+                    _timed_call(
+                        "get_docs_paginated",
+                        rag.doc_status.get_docs_paginated(
+                            status_filter=request.status_filter,
+                            page=1,
+                            page_size=fetch_page_size,
+                            sort_field=request.sort_field,
+                            sort_direction=request.sort_direction,
+                        ),
+                    )
+                )
+            else:
+                docs_task = asyncio.create_task(
+                    _timed_call(
+                        "get_docs_paginated",
+                        rag.doc_status.get_docs_paginated(
+                            status_filter=request.status_filter,
+                            page=request.page,
+                            page_size=request.page_size,
+                            sort_field=request.sort_field,
+                            sort_direction=request.sort_direction,
+                        ),
+                    )
+                )
             status_counts_task = asyncio.create_task(
                 _timed_call(
                     "get_all_status_counts",
@@ -3219,6 +3328,19 @@ def create_document_routes(
                 trace_id,
                 query_await_elapsed,
             )
+
+            # Apply in-memory folder filter and re-paginate when needed
+            if folder_filter:
+                documents_with_ids = [
+                    (doc_id, doc)
+                    for doc_id, doc in documents_with_ids
+                    if (doc.metadata or {}).get("folder") == folder_filter
+                ]
+                total_count = len(documents_with_ids)
+                start_idx = (request.page - 1) * request.page_size
+                documents_with_ids = documents_with_ids[
+                    start_idx: start_idx + request.page_size
+                ]
 
             # Convert documents to response format
             response_assembly_start = time.perf_counter()

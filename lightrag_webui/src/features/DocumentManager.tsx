@@ -17,6 +17,7 @@ import Checkbox from '@/components/ui/Checkbox'
 import UploadDocumentsDialog from '@/components/documents/UploadDocumentsDialog'
 import ClearDocumentsDialog from '@/components/documents/ClearDocumentsDialog'
 import DeleteDocumentsDialog from '@/components/documents/DeleteDocumentsDialog'
+import FolderPanel from '@/components/documents/FolderPanel'
 import PaginationControls from '@/components/ui/PaginationControls'
 
 import {
@@ -267,6 +268,9 @@ export default function DocumentManager() {
   // Sort state
   const [sortField, setSortField] = useState<SortField>('updated_at')
   const [sortDirection, setSortDirection] = useState<SortDirection>('desc')
+
+  // Folder sidebar state
+  const [selectedFolder, setSelectedFolder] = useState<string | null>(null)
 
   // State for document status filter
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -598,11 +602,12 @@ export default function DocumentManager() {
     page: number = query.page
   ): DocumentsRequest => ({
     status_filter: query.statusFilter === 'all' ? null : query.statusFilter,
+    folder_filter: selectedFolder ?? null,
     page,
     page_size: query.pageSize,
     sort_field: query.sortField,
     sort_direction: query.sortDirection
-  }), [])
+  }), [selectedFolder])
 
   // Utility function to update component state
   const updateComponentState = useCallback((response: any) => {
@@ -1159,6 +1164,15 @@ export default function DocumentManager() {
     setSelectedDocIds([])
   }, [pagination.page, statusFilter, sortField, sortDirection]);
 
+  // Reset to page 1 and refetch when folder filter changes
+  useEffect(() => {
+    if (currentTab === 'documents') {
+      setPagination(prev => ({ ...prev, page: 1 }))
+      fetchPaginatedDocuments(1, pagination.page_size, statusFilter)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedFolder])
+
   // Central effect to handle all data fetching
   useEffect(() => {
     if (currentTab === 'documents') {
@@ -1179,7 +1193,15 @@ export default function DocumentManager() {
       <CardHeader className="py-2 px-6">
         <CardTitle className="text-lg">{t('documentPanel.documentManager.title')}</CardTitle>
       </CardHeader>
-      <CardContent className="flex-1 flex flex-col min-h-0 overflow-auto">
+      <CardContent className="flex-1 flex flex-row min-h-0 p-0 overflow-hidden">
+        {/* Folder sidebar */}
+        <FolderPanel
+          selectedFolder={selectedFolder}
+          onFolderSelect={setSelectedFolder}
+          onRefresh={() => {/* panel refreshes itself */}}
+        />
+        {/* Main document area */}
+        <div className="flex-1 flex flex-col min-h-0 overflow-auto p-4 pt-2">
         <div className="flex justify-between items-center gap-2 mb-2">
           <div className="flex gap-2">
             <Button
@@ -1246,7 +1268,10 @@ export default function DocumentManager() {
             ) : !isSelectionMode ? (
               <ClearDocumentsDialog onDocumentsCleared={handleDocumentsCleared} />
             ) : null}
-            <UploadDocumentsDialog onDocumentsUploaded={() => handleIntelligentRefresh(undefined, false, 120000)} />
+            <UploadDocumentsDialog
+              defaultFolder={selectedFolder ?? undefined}
+              onDocumentsUploaded={() => handleIntelligentRefresh(undefined, false, 120000)}
+            />
             <PipelineStatusDialog
               open={showPipelineStatus}
               onOpenChange={setShowPipelineStatus}
@@ -1257,7 +1282,14 @@ export default function DocumentManager() {
         <Card className="flex-1 flex flex-col border rounded-md min-h-0 mb-2">
           <CardHeader className="flex-none py-2 px-4">
             <div className="flex justify-between items-center">
-              <CardTitle>{t('documentPanel.documentManager.uploadedTitle')}</CardTitle>
+              <CardTitle className="flex items-center gap-2">
+                {t('documentPanel.documentManager.uploadedTitle')}
+                {selectedFolder && (
+                  <span className="text-xs font-normal text-muted-foreground bg-muted px-2 py-0.5 rounded-full">
+                    {selectedFolder}
+                  </span>
+                )}
+              </CardTitle>
               <div className="flex items-center gap-2">
                 <div className="flex gap-1" dir={i18n.dir()}>
                   <Button
@@ -1536,6 +1568,7 @@ export default function DocumentManager() {
             )}
           </CardContent>
         </Card>
+        </div>{/* end main document area */}
       </CardContent>
     </Card>
   )

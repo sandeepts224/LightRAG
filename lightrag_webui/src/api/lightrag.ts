@@ -210,8 +210,19 @@ export type TrackStatusResponse = {
   status_summary: Record<string, number>
 }
 
+export type FolderInfo = {
+  name: string
+  count: number
+}
+
+export type FoldersResponse = {
+  folders: FolderInfo[]
+  total: number
+}
+
 export type DocumentsRequest = {
   status_filter?: DocStatus | null
+  folder_filter?: string | null
   page: number
   page_size: number
   sort_field: 'created_at' | 'updated_at' | 'id' | 'file_path'
@@ -789,12 +800,28 @@ export const insertTexts = async (texts: string[]): Promise<DocActionResponse> =
   return response.data
 }
 
+export const getDocumentFolders = async (): Promise<FoldersResponse> => {
+  const response = await axiosInstance.get('/documents/folders')
+  return response.data
+}
+
+export const getFolderGraphLabels = async (folder: string): Promise<string[]> => {
+  const response = await axiosInstance.get('/graph/label/folder', {
+    params: { folder }
+  })
+  return response.data
+}
+
 export const uploadDocument = async (
   file: File,
-  onUploadProgress?: (percentCompleted: number) => void
+  onUploadProgress?: (percentCompleted: number) => void,
+  folder?: string
 ): Promise<DocActionResponse> => {
   const formData = new FormData()
   formData.append('file', file)
+  if (folder && folder.trim()) {
+    formData.append('folder', folder.trim())
+  }
 
   const response = await axiosInstance.post('/documents/upload', formData, {
     headers: {

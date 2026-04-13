@@ -24,6 +24,9 @@ import LegendButton from '@/components/graph/LegendButton'
 import { useSettingsStore } from '@/stores/settings'
 import { useGraphStore } from '@/stores/graph'
 import { labelColorDarkTheme, labelColorLightTheme } from '@/lib/constants'
+import { getDocumentFolders, getFolderGraphLabels, FolderInfo } from '@/api/lightrag'
+import { cn } from '@/lib/utils'
+import { FolderIcon, XIcon, ChevronDownIcon } from 'lucide-react'
 
 import '@react-sigma/core/lib/style.css'
 import '@react-sigma/graph-search/lib/style.css'
@@ -177,6 +180,39 @@ const GraphViewer = () => {
   // but testing showed it wasn't executing or having any effect, while the backup mechanism
   // in GraphControl was sufficient. This code was removed to simplify implementation
 
+  // ── Folder filter state ────────────────────────────────────────────────────
+  const [folders, setFolders] = useState<FolderInfo[]>([])
+  const [selectedFolder, setSelectedFolder] = useState<string | null>(null)
+  const [folderLabels, setFolderLabels] = useState<string[]>([])
+  const [isFolderLoading, setIsFolderLoading] = useState(false)
+  const [showFolderDropdown, setShowFolderDropdown] = useState(false)
+
+  // Load folder list once
+  useEffect(() => {
+    getDocumentFolders()
+      .then((data) => setFolders(data.folders))
+      .catch(() => {/* non-critical */})
+  }, [])
+
+  // When folder changes, load its entity labels
+  useEffect(() => {
+    if (!selectedFolder) {
+      setFolderLabels([])
+      return
+    }
+    setIsFolderLoading(true)
+    getFolderGraphLabels(selectedFolder)
+      .then(setFolderLabels)
+      .catch(() => setFolderLabels([]))
+      .finally(() => setIsFolderLoading(false))
+  }, [selectedFolder])
+
+  const handleFolderLabelClick = useCallback((label: string) => {
+    // Load this label into the graph viewer
+    useSettingsStore.getState().setQueryLabel(label)
+  }, [])
+  // ── End folder filter ──────────────────────────────────────────────────────
+
   const onSearchFocus = useCallback((value: GraphSearchOption | null) => {
     if (value === null) useGraphStore.getState().setFocusedNode(null)
     else if (value.type === 'nodes') useGraphStore.getState().setFocusedNode(value.id)
@@ -210,14 +246,98 @@ const GraphViewer = () => {
 
         <FocusOnNode node={autoFocusedNode} move={moveToSelectedNode} />
 
-        <div className="absolute top-2 left-2 flex items-start gap-2">
-          <GraphLabels />
-          {showNodeSearchBar && !isThemeSwitching && (
-            <GraphSearch
-              value={searchInitSelectedNode}
-              onFocus={onSearchFocus}
-              onChange={onSearchSelect}
-            />
+        <div className="absolute top-2 left-2 flex flex-col items-start gap-2">
+          <div className="flex items-start gap-2">
+            <GraphLabels />
+            {showNodeSearchBar && !isThemeSwitching && (
+              <GraphSearch
+                value={searchInitSelectedNode}
+                onFocus={onSearchFocus}
+                onChange={onSearchSelect}
+              />
+            )}
+          </div>
+
+          {/* Folder filter – scopes the graph to entities from a specific folder */}
+          {folders.length > 0 && (
+            <div className="relative">
+              <button
+                onClick={() => setShowFolderDropdown((v) => !v)}
+                className={cn(
+                  'flex items-center gap-1.5 rounded-md border bg-background/90 px-2.5 py-1.5 text-xs shadow-sm backdrop-blur-sm transition-colors hover:bg-accent',
+                  selectedFolder && 'border-primary text-primary',
+                )}
+              >
+                <FolderIcon className="h-3.5 w-3.5" />
+                <span>{selectedFolder ?? 'Filter by folder'}</span>
+                {selectedFolder ? (
+                  <XIcon
+                    className="h-3 w-3 ml-0.5 hover:text-destructive"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      setSelectedFolder(null)
+                      setShowFolderDropdown(false)
+                    }}
+                  />
+                ) : (
+                  <ChevronDownIcon className="h-3 w-3" />
+                )}
+              </button>
+
+              {showFolderDropdown && (
+                <div className="absolute top-full mt-1 left-0 z-50 rounded-md border bg-background shadow-md min-w-[180px] max-h-52 overflow-y-auto">
+                  {folders.map((f) => (
+                    <button
+                      key={f.name}
+                      onClick={() => {
+                        setSelectedFolder(f.name)
+                        setShowFolderDropdown(false)
+                      }}
+                      className={cn(
+                        'flex items-center justify-between w-full px-3 py-1.5 text-xs hover:bg-accent text-left',
+                        selectedFolder === f.name && 'bg-accent font-medium',
+                      )}
+                    >
+                      <span className="truncate">{f.name}</span>
+                      <span className="text-muted-foreground ml-2 tabular-nums">{f.count}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Entity labels for the selected folder */}
+          {selectedFolder && (
+            <div className="rounded-md border bg-background/90 shadow-sm backdrop-blur-sm p-2 max-w-xs">
+              <p className="text-xs font-medium text-muted-foreground mb-1.5">
+                {isFolderLoading
+                  ? 'Loading entities…'
+                  : `${folderLabels.length} entities in "${selectedFolder}"`}
+              </p>
+              {!isFolderLoading && folderLabels.length > 0 && (
+                <div className="flex flex-wrap gap-1 max-h-32 overflow-y-auto">
+                  {folderLabels.slice(0, 60).map((label) => (
+                    <button
+                      key={label}
+                      onClick={() => handleFolderLabelClick(label)}
+                      className="rounded-full bg-muted px-2 py-0.5 text-xs hover:bg-primary hover:text-primary-foreground transition-colors truncate max-w-[140px]"
+                      title={label}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                  {folderLabels.length > 60 && (
+                    <span className="text-xs text-muted-foreground self-center">
+                      +{folderLabels.length - 60} more
+                    </span>
+                  )}
+                </div>
+              )}
+              {!isFolderLoading && folderLabels.length === 0 && (
+                <p className="text-xs text-muted-foreground">No graph entities found for this folder.</p>
+              )}
+            </div>
           )}
         </div>
 

@@ -2,7 +2,7 @@
 This module contains all graph-related routes for the LightRAG API.
 """
 
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 import traceback
 from fastapi import APIRouter, Depends, Query, HTTPException
 from pydantic import BaseModel, Field
@@ -104,6 +104,81 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             logger.error(traceback.format_exc())
             raise HTTPException(
                 status_code=500, detail=f"Error getting graph labels: {str(e)}"
+            )
+
+    @router.get("/graph/label/folder", dependencies=[Depends(combined_auth)])
+    async def get_folder_graph_labels(
+        folder: str = Query(..., description="Folder name to filter entity labels by"),
+    ) -> List[str]:
+        """
+        Get entity labels that appear in documents belonging to a specific folder.
+
+        This resolves the chain: folder → doc_ids → chunk_ids → entity source_ids → labels.
+
+        Args:
+            folder (str): Folder name stored in document metadata
+
+        Returns:
+            List[str]: Sorted list of entity labels from documents in the folder
+        """
+        try:
+            # Step 1: collect doc_ids belonging to this folder
+            all_docs, _ = await rag.doc_status.get_docs_paginated(
+                status_filter=None,
+                page=1,
+                page_size=10000,
+                sort_field="updated_at",
+                sort_direction="desc",
+            )
+            folder_doc_ids: set[str] = {
+                doc_id
+                for doc_id, doc in all_docs
+                if (doc.metadata or {}).get("folder") == folder
+            }
+
+            if not folder_doc_ids:
+                return []
+
+            # Step 2: collect chunk_ids from the doc status records (chunks_list field).
+            # DocProcessingStatus.chunks_list already contains the chunk IDs for each doc,
+            # so we don't need to scan the entire text_chunks KV store.
+            folder_chunk_ids: set[str] = set()
+            for doc_id, doc in all_docs:
+                if doc_id not in folder_doc_ids:
+                    continue
+                for chunk_id in (doc.chunks_list or []):
+                    if chunk_id:
+                        folder_chunk_ids.add(chunk_id)
+
+            if not folder_chunk_ids:
+                return []
+
+            # Step 3: get entity labels from the graph whose source_id is in
+            # folder_chunk_ids.  We query all node labels then filter by source_id.
+            all_labels: List[str] = await rag.get_graph_labels()
+            matching_labels: List[str] = []
+            for label in all_labels:
+                node = await rag.chunk_entity_relation_graph.get_node(label)
+                if node is None:
+                    continue
+                source_id = node.get("source_id", "")
+                # source_id may contain multiple chunk ids separated by "<SEP>"
+                node_chunk_ids = {
+                    s.strip() for s in source_id.split("<SEP>") if s.strip()
+                }
+                if node_chunk_ids & folder_chunk_ids:
+                    matching_labels.append(label)
+
+            return sorted(matching_labels)
+
+        except Exception as e:
+            logger.error(
+                f"Error getting folder graph labels for folder '{folder}': {str(e)}"
+            )
+            logger.error(traceback.format_exc())
+            raise HTTPException(
+                status_code=500,
+                detail=f"Error getting folder graph labels: {str(e)}",
             )
 
     @router.get("/graph/label/popular", dependencies=[Depends(combined_auth)])

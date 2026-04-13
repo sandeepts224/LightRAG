@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useEffect } from 'react'
 import { FileRejection } from 'react-dropzone'
 import Button from '@/components/ui/Button'
 import {
@@ -10,23 +10,44 @@ import {
   DialogTrigger
 } from '@/components/ui/Dialog'
 import FileUploader from '@/components/ui/FileUploader'
+import Input from '@/components/ui/Input'
 import { toast } from 'sonner'
 import { errorMessage } from '@/lib/utils'
-import { uploadDocument } from '@/api/lightrag'
+import { uploadDocument, getDocumentFolders, FolderInfo } from '@/api/lightrag'
 
-import { UploadIcon } from 'lucide-react'
+import { UploadIcon, FolderIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 interface UploadDocumentsDialogProps {
   onDocumentsUploaded?: () => Promise<void>
+  /** Pre-fill the folder field with this value (set by DocumentManager when a folder is selected) */
+  defaultFolder?: string
 }
 
-export default function UploadDocumentsDialog({ onDocumentsUploaded }: UploadDocumentsDialogProps) {
+export default function UploadDocumentsDialog({
+  onDocumentsUploaded,
+  defaultFolder,
+}: UploadDocumentsDialogProps) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
   const [isUploading, setIsUploading] = useState(false)
   const [progresses, setProgresses] = useState<Record<string, number>>({})
   const [fileErrors, setFileErrors] = useState<Record<string, string>>({})
+  const [folder, setFolder] = useState<string>(defaultFolder ?? '')
+  const [existingFolders, setExistingFolders] = useState<FolderInfo[]>([])
+
+  // Sync defaultFolder when it changes (e.g. user selects a different folder in the panel)
+  useEffect(() => {
+    setFolder(defaultFolder ?? '')
+  }, [defaultFolder])
+
+  // Load existing folders for the datalist autocomplete
+  useEffect(() => {
+    if (!open) return
+    getDocumentFolders()
+      .then((data) => setExistingFolders(data.folders))
+      .catch(() => {/* non-critical */})
+  }, [open])
 
   const handleRejectedFiles = useCallback(
     (rejectedFiles: FileRejection[]) => {
@@ -95,13 +116,17 @@ export default function UploadDocumentsDialog({ onDocumentsUploaded }: UploadDoc
               [file.name]: 0
             }))
 
-            const result = await uploadDocument(file, (percentCompleted: number) => {
+            const result = await uploadDocument(
+              file,
+              (percentCompleted: number) => {
               console.debug(t('documentPanel.uploadDocuments.single.uploading', { name: file.name, percent: percentCompleted }))
               setProgresses((pre) => ({
                 ...pre,
                 [file.name]: percentCompleted
               }))
-            })
+            },
+              folder.trim() || undefined,
+            )
 
             if (result.status === 'duplicated') {
               uploadErrors[file.name] = t('documentPanel.uploadDocuments.fileUploader.duplicateFile')
@@ -204,6 +229,33 @@ export default function UploadDocumentsDialog({ onDocumentsUploaded }: UploadDoc
             {t('documentPanel.uploadDocuments.description')}
           </DialogDescription>
         </DialogHeader>
+
+        {/* Folder selector */}
+        <div className="flex flex-col gap-1">
+          <label className="text-sm font-medium flex items-center gap-1.5">
+            <FolderIcon className="h-3.5 w-3.5 text-muted-foreground" />
+            Folder <span className="text-muted-foreground font-normal">(optional)</span>
+          </label>
+          <Input
+            list="folder-suggestions"
+            placeholder="e.g. Agency-DOD, Quarter-Q2"
+            value={folder}
+            onChange={(e) => setFolder(e.target.value)}
+            disabled={isUploading}
+            className="h-8 text-sm"
+          />
+          {existingFolders.length > 0 && (
+            <datalist id="folder-suggestions">
+              {existingFolders.map((f) => (
+                <option key={f.name} value={f.name} />
+              ))}
+            </datalist>
+          )}
+          <p className="text-xs text-muted-foreground">
+            Documents with the same folder name will be grouped together.
+          </p>
+        </div>
+
         <FileUploader
           maxFileCount={Infinity}
           maxSize={200 * 1024 * 1024}
